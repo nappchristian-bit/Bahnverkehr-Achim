@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Strommonitor Deutschland – SMARD</title>
+<style>
+:root{
+  --green:#55a868;--green-dark:#176b3a;--grey:#777;--red:#d64545;
+  --ink:#1f2937;--muted:#64748b;--line:#e2e8f0;--bg:#f3f6f8;
+  --panel:#fff;--blue:#245b91;
+}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--bg);color:var(--ink);font-family:Arial,Helvetica,sans-serif}
+.page{max-width:1700px;margin:0 auto}
+header{text-align:center;margin-bottom:18px}
+h1{font-size:clamp(24px,3vw,34px);margin:0 0 7px;letter-spacing:.04em}
+.subtitle{color:var(--muted);font-size:15px}
+.toolbar{display:flex;justify-content:center;align-items:center;gap:14px;flex-wrap:wrap;margin:18px 0}
+button{border:0;border-radius:8px;padding:11px 20px;background:var(--green-dark);color:#fff;font-size:15px;font-weight:700;cursor:pointer}
+button:hover{background:#12552e}button:disabled{opacity:.6;cursor:wait}
+.updated{font-size:13px;color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:stretch}
+.card{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 15px 12px;box-shadow:0 3px 12px rgba(15,23,42,.05)}
+.card h2{text-align:center;font-size:18px;margin:2px 0 8px}
+.chart-wrap{height:430px;position:relative}
+canvas{display:block;width:100%;height:100%}
+.legend{display:flex;justify-content:center;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#475569}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.swatch{width:12px;height:12px;border-radius:2px;display:inline-block}
+.line-swatch{width:18px;height:0;border-top:2px solid var(--green-dark);display:inline-block}
+.dash-swatch{width:18px;height:0;border-top:2px dashed var(--red);display:inline-block}
+#status{margin-top:17px;padding:12px 14px;border-radius:8px;background:#e8edf2;color:#475569;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+#status.error{background:#fff0f0;color:#a12626}
+.note{margin-top:10px;text-align:center;color:var(--muted);font-size:12px;line-height:1.5}
+@media(max-width:950px){body{padding:15px}.cards{grid-template-columns:1fr}.chart-wrap{height:390px}}
+@media(max-width:520px){body{padding:9px}.card{padding:9px}.chart-wrap{height:340px}.legend{gap:9px;font-size:11px}}
+</style>
+</head>
+<body>
+<main class="page">
+<header>
+  <h1>STROMMONITOR DEUTSCHLAND</h1>
+  <div class="subtitle">Erneuerbare und konventionelle Stromerzeugung</div>
+</header>
+
+<div class="toolbar">
+  <button id="refreshButton" type="button">Daten aktualisieren</button>
+  <span class="updated" id="lastUpdate">Noch keine Daten geladen</span>
+</div>
+
+<section class="cards">
+  <article class="card">
+    <h2 id="yesterdayTitle">GESTERN</h2>
+    <div class="chart-wrap"><canvas id="yesterdayChart"></canvas></div>
+    <div class="legend">
+      <span><i class="swatch" style="background:#55a868"></i>Ökologisch</span>
+      <span><i class="swatch" style="background:#777"></i>Konventionell</span>
+      <span><i class="line-swatch"></i>Ökoanteil</span>
+      <span><i class="dash-swatch"></i>Durchschnitt</span>
+    </div>
+  </article>
+  <article class="card">
+    <h2 id="todayTitle">HEUTE</h2>
+    <div class="chart-wrap"><canvas id="todayChart"></canvas></div>
+    <div class="legend">
+      <span><i class="swatch" style="background:#55a868"></i>Ökologisch</span>
+      <span><i class="swatch" style="background:#777"></i>Konventionell</span>
+      <span><i class="line-swatch"></i>Ökoanteil</span>
+      <span><i class="dash-swatch"></i>Durchschnitt</span>
+    </div>
+  </article>
+</section>
+
+<div id="status" role="status">Bereit. Beim Start werden die aktuellen SMARD-Daten geladen.</div>
+<div class="note">
+  Datenquelle: Bundesnetzagentur | SMARD.de · Viertelstundenwerte · Stromerzeugung in GW<br>
+  Die SMARD-Daten werden zeitverzögert veröffentlicht. Die HTML-Datei benötigt eine Internetverbindung.
+</div>
+</main>
+
+<script>
+"use strict";
+
+/*
+  SMARD-Datenzugriff
+  Dokumentiertes URL-Muster:
+  /app/chart_data/{filter}/DE/index_quarterhour.json
+  /app/chart_data/{filter}/DE/{filter}_DE_quarterhour_{timestamp}.json
+*/
+const SMARD_BASE = "https://www.smard.de/app/chart_data";
+const RESOLUTION = "quarterhour";
+
+const SOURCES = [
+  // Erneuerbare Energien
+  {id:1225, name:"Wind Offshore", group:"renewable"},
+  {id:1226, name:"Wasserkraft", group:"renewable"},
+  {id:1228, name:"Sonstige Erneuerbare", group:"renewable"},
+  {id:4066, name:"Biomasse", group:"renewable"},
+  {id:4067, name:"Wind Onshore", group:"renewable"},
+  {id:4068, name:"Photovoltaik", group:"renewable"},
+
+  // Konventionelle Energien
+  {id:1223, name:"Braunkohle", group:"conventional"},
+  {id:1224, name:"Kernenergie", group:"conventional"},
+  {id:1227, name:"Sonstige Konventionelle", group:"conventional"},
+  {id:4069, name:"Steinkohle", group:"conventional"},
+  {id:4071, name:"Erdgas", group:"conventional"}
+];
+
+let dayData = {};
+let latestTimestamp = null;
+
+function dateKey(date){
+  const y=date.getFullYear();
+  const m=String(date.getMonth()+1).padStart(2,"0");
+  const d=String(date.getDate()).padStart(2,"0");
+  return `${y}-${m}-${d}`;
+}
+function formatDate(date){return date.toLocaleDateString("de-DE");}
+function formatTime(date){return date.toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"});}
+function setStatus(message,error=false){
+  const el=document.getElementById("status");
+  el.textContent=message;
+  el.classList.toggle("error",error);
+}
+async function fetchJson(url){
+  const response=await fetch(url,{method:"GET",mode:"cors",cache:"no-store"});
+  if(!response.ok)throw new Error(`HTTP ${response.status} bei ${url}`);
+  return await response.json();
+}
+
+/* Holt für einen Energieträger den neuesten verfügbaren Datenblock. */
+async function ladeReihe(source){
+  const indexUrl=`${SMARD_BASE}/${source.id}/DE/index_${RESOLUTION}.json`;
+  const indexData=await fetchJson(indexUrl);
+  const timestamps=indexData.timestamps||[];
+  if(!timestamps.length)throw new Error(`Keine Zeitstempel für ${source.name}`);
+
+  const blockTimestamp=Math.max(...timestamps);
+  const seriesUrl=`${SMARD_BASE}/${source.id}/DE/${source.id}_DE_${RESOLUTION}_${blockTimestamp}.json`;
+  const seriesData=await fetchJson(seriesUrl);
+
+  if(!Array.isArray(seriesData.series))throw new Error(`Ungültige Zeitreihe für ${source.name}`);
+  return {source,series:seriesData.series,created:seriesData.meta_data?.created||null};
+}
+
+/* Fasst alle Energieträger nach Zeitstempel zusammen. */
+function kombiniereReihen(reihen){
+  const points=new Map();
+  let newest=null;
+
+  for(const item of reihen){
+    if(!item)continue;
+    for(const pair of item.series){
+      if(!Array.isArray(pair)||pair.length<2)continue;
+      const timestamp=Number(pair[0]);
+      const value=pair[1]===null?0:Number(pair[1]);
+      if(!Number.isFinite(timestamp)||!Number.isFinite(value))continue;
+
+      if(!points.has(timestamp)){
+        points.set(timestamp,{timestamp,renewable:0,conventional:0,seenRenewable:false,seenConventional:false});
+      }
+      const p=points.get(timestamp);
+      if(item.source.group==="renewable"){
+        p.renewable+=value;
+        p.seenRenewable=true;
+      }else{
+        p.conventional+=value;
+        p.seenConventional=true;
+      }
+      if(newest===null||timestamp>newest)newest=timestamp;
+    }
+  }
+
+  const sorted=[...points.values()].sort((a,b)=>a.timestamp-b.timestamp);
+  const byDay={};
+
+  for(const p of sorted){
+    const date=new Date(p.timestamp);
+    const key=dateKey(date);
+    if(!byDay[key])byDay[key]=[];
+    const total=p.renewable+p.conventional;
+    byDay[key].push({
+      timestamp:p.timestamp,
+      time:formatTime(date),
+      renewable:p.renewable/1000,
+      conventional:p.conventional/1000,
+      share:total>0?p.renewable/total*100:null
+    });
+  }
+  return {byDay,newest};
+}
+
+/* Zeichnet die gestapelten Flächen und die Prozentkurven ohne externe Chart-Bibliothek. */
+function drawChart(canvasId,titleId,date,label,data){
+  document.getElementById(titleId).textContent=label;
+  const canvas=document.getElementById(canvasId);
+  const rect=canvas.getBoundingClientRect();
+  const dpr=window.devicePixelRatio||1;
+  const width=Math.max(320,rect.width);
+  const height=Math.max(280,rect.height);
+  canvas.width=Math.round(width*dpr);
+  canvas.height=Math.round(height*dpr);
+  const ctx=canvas.getContext("2d");
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,width,height);
+
+  const points=data[dateKey(date)]||[];
+  const left=57,right=55,top=28,bottom=43;
+  const plotW=width-left-right,plotH=height-top-bottom;
+  const x=i=>left+(points.length<=1?0:i/(points.length-1))*plotW;
+
+  ctx.font="11px Arial";
+  ctx.fillStyle="#64748b";
+  ctx.strokeStyle="#e5e7eb";
+  ctx.lineWidth=1;
+
+  if(!points.length){
+    ctx.textAlign="center";ctx.textBaseline="middle";
+    ctx.font="14px Arial";ctx.fillText("Für diesen Tag sind noch keine Daten verfügbar.",width/2,height/2);
+    return;
+  }
+
+  const maxTotal=Math.max(1,...points.map(p=>p.renewable+p.conventional));
+  const yMax=Math.ceil(maxTotal*1.12*2)/2;
+  const y=v=>top+plotH-(v/yMax)*plotH;
+  const yPct=v=>top+plotH-(v/100)*plotH;
+
+  // Horizontale Rasterlinien und linke GW-Achse.
+  ctx.textAlign="right";ctx.textBaseline="middle";
+  for(let i=0;i<=4;i++){
+    const value=yMax*i/4;
+    const yy=y(value);
+    ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(left+plotW,yy);ctx.stroke();
+    ctx.fillText(value.toFixed(1),left-8,yy);
+  }
+
+  // Rechte Prozentachse.
+  ctx.textAlign="left";
+  for(let i=0;i<=4;i++){
+    const value=i*25,yy=yPct(value);
+    ctx.fillText(`${value} %`,left+plotW+8,yy);
+  }
+
+  // Gestapelte Flächen.
+  ctx.beginPath();
+  ctx.moveTo(x(0),y(0));
+  points.forEach((p,i)=>ctx.lineTo(x(i),y(p.renewable)));
+  ctx.lineTo(x(points.length-1),y(0));
+  ctx.closePath();
+  ctx.fillStyle="rgba(85,168,104,.88)";ctx.fill();
+
+  ctx.beginPath();
+  points.forEach((p,i)=>{
+    const total=p.renewable+p.conventional;
+    if(i===0)ctx.moveTo(x(i),y(total));else ctx.lineTo(x(i),y(total));
+  });
+  for(let i=points.length-1;i>=0;i--)ctx.lineTo(x(i),y(points[i].renewable));
+  ctx.closePath();
+  ctx.fillStyle="rgba(119,119,119,.86)";ctx.fill();
+
+  // Ökostromanteil.
+  ctx.beginPath();
+  let started=false;
+  points.forEach((p,i)=>{
+    if(p.share===null)return;
+    if(!started){ctx.moveTo(x(i),yPct(p.share));started=true;}
+    else ctx.lineTo(x(i),yPct(p.share));
+  });
+  ctx.strokeStyle="#176b3a";ctx.lineWidth=2;ctx.stroke();
+
+  // Durchschnittslinie.
+  const shares=points.map(p=>p.share).filter(v=>v!==null&&Number.isFinite(v));
+  const average=shares.length?shares.reduce((a,b)=>a+b,0)/shares.length:null;
+  if(average!==null){
+    const yy=yPct(average);
+    ctx.save();ctx.setLineDash([7,5]);ctx.strokeStyle="#d64545";ctx.lineWidth=1.7;
+    ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(left+plotW,yy);ctx.stroke();ctx.restore();
+    ctx.fillStyle="#d64545";ctx.font="bold 11px Arial";ctx.textAlign="right";
+    ctx.fillText(`Ø ${average.toFixed(1)} %`,left+plotW-5,Math.max(top+9,yy-9));
+  }
+
+  // Zeitachse: alle vier Stunden.
+  ctx.fillStyle="#64748b";ctx.font="11px Arial";ctx.textAlign="center";ctx.textBaseline="top";
+  const labels=["00:00","04:00","08:00","12:00","16:00","20:00"];
+  for(let hour=0;hour<24;hour+=4){
+    const idx=Math.round(hour/24*(points.length-1));
+    if(points[idx])ctx.fillText(labels[hour/4],x(idx),top+plotH+9);
+  }
+
+  // Achsentitel.
+  ctx.save();ctx.translate(14,top+plotH/2);ctx.rotate(-Math.PI/2);
+  ctx.textAlign="center";ctx.fillStyle="#475569";ctx.font="12px Arial";
+  ctx.fillText("Stromerzeugung in GW",0,0);ctx.restore();
+
+  ctx.save();ctx.translate(width-10,top+plotH/2);ctx.rotate(Math.PI/2);
+  ctx.textAlign="center";ctx.fillStyle="#176b3a";ctx.font="12px Arial";
+  ctx.fillText("Ökostromanteil in %",0,0);ctx.restore();
+
+  return {count:points.length,average};
+}
+
+async function aktualisieren(){
+  const button=document.getElementById("refreshButton");
+  button.disabled=true;button.textContent="Lade SMARD-Daten ...";
+  setStatus("Rufe die Zeitreihen der Bundesnetzagentur (SMARD) ab. Das kann einige Sekunden dauern ...");
+
+  try{
+    // Pro Energieträger werden Index und neuester Datenblock abgefragt.
+    const results=await Promise.allSettled(SOURCES.map(ladeReihe));
+    const good=results.filter(r=>r.status==="fulfilled").map(r=>r.value);
+    const failed=results.filter(r=>r.status==="rejected");
+
+    if(!good.length){
+      const reason=failed[0]?.reason?.message||"Unbekannter Fehler";
+      throw new Error(reason);
+    }
+
+    const combined=kombiniereReihen(good);
+    dayData=combined.byDay;
+    latestTimestamp=combined.newest;
+
+    const today=new Date();today.setHours(0,0,0,0);
+    const yesterday=new Date(today);yesterday.setDate(today.getDate()-1);
+
+    const yInfo=drawChart("yesterdayChart","yesterdayTitle",yesterday,
+      `GESTERN – ${formatDate(yesterday)}`,dayData);
+    const tInfo=drawChart("todayChart","todayTitle",today,
+      `HEUTE – ${formatDate(today)}`,dayData);
+
+    const updated=new Date().toLocaleTimeString("de-DE");
+    const dataTime=latestTimestamp?new Date(latestTimestamp):null;
+    let message=`SMARD-Daten geladen: ${good.length} von ${SOURCES.length} Energieträgern erfolgreich. `;
+    if(dataTime)message+=`Letzter verfügbarer Messzeitpunkt: ${dataTime.toLocaleString("de-DE")}. `;
+    message+=`Abfrage: ${updated}.`;
+    if(failed.length)message+=` Hinweis: ${failed.length} Energieträger konnten nicht geladen werden (${failed.map(r=>r.reason?.message||"Fehler").slice(0,2).join("; ")}).`;
+    setStatus(message,failed.length>0);
+
+    document.getElementById("lastUpdate").textContent=`Abgerufen: ${updated}`;
+  }catch(error){
+    setStatus(
+      `Daten konnten nicht geladen werden: ${error.message}. Falls in der Browserkonsole ein CORS-Fehler erscheint, erlaubt SMARD den direkten Zugriff aus lokalen HTML-Dateien nicht. Die HTML-Datei selbst benötigt keine Python-Installation.`,
+      true
+    );
+    console.error("SMARD-Strommonitor:",error);
+  }finally{
+    button.disabled=false;button.textContent="Daten aktualisieren";
+  }
+}
+
+document.getElementById("refreshButton").addEventListener("click",aktualisieren);
+window.addEventListener("resize",()=>{
+  if(!Object.keys(dayData).length)return;
+  const today=new Date();today.setHours(0,0,0,0);
+  const yesterday=new Date(today);yesterday.setDate(today.getDate()-1);
+  drawChart("yesterdayChart","yesterdayTitle",yesterday,`GESTERN – ${formatDate(yesterday)}`,dayData);
+  drawChart("todayChart","todayTitle",today,`HEUTE – ${formatDate(today)}`,dayData);
+});
+aktualisieren();
+</script>
+</body>
+</html>
